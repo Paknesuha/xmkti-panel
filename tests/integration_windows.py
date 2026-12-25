@@ -89,7 +89,8 @@ class Integration(unittest.TestCase):
         script = DATA / "konek.php"
         script.write_text("<?php $d = new PDO('mysql:host=127.0.0.1;dbname=db_siakad;charset=utf8mb4', 'siakad', 'p\\'a\\\\s\"s');"
                           "echo bin2hex($d->query('SELECT n FROM s')->fetchColumn());")
-        out = subprocess.check_output([str(XAMPP / "php/php.exe"), str(script)], text=True)
+        # php.ini XAMPP portable memakai path tanpa huruf drive, jadi harus dijalankan dari drive yang sama.
+        out = subprocess.check_output([str(XAMPP / "php/php.exe"), str(script)], text=True, cwd=str(XAMPP))
         self.assertEqual(out, "é🎓".encode().hex())
         self.assertEqual(api.raw("GET", "/api/databases/export", name="db_siakad")[1][:2], b"\x1f\x8b")
 

@@ -187,7 +187,8 @@ class Database:
         errors = self.state.folder / "dump-error.log"
         with open(errors, "w+b") as err, opener(target, "wb") as out:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, creationflags=NO_WINDOW)
-            shutil.copyfileobj(proc.stdout, out, 1 << 20)
+            with proc.stdout:
+                shutil.copyfileobj(proc.stdout, out, 1 << 20)
             code = proc.wait()
             err.seek(0)
             message = err.read()
@@ -218,7 +219,8 @@ class Database:
             proc.stdin.close()
         except OSError:
             pass
-        message = proc.stderr.read()
+        with proc.stderr:
+            message = proc.stderr.read()
         if proc.wait():
             raise self._explain(message)
 
