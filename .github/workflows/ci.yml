@@ -15,10 +15,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.8", "3.13"]
+        exclude:
+          # Python 3.8 tidak tersedia di ubuntu-latest; diuji lewat ubuntu-22.04.
+          - os: ubuntu-latest
+            python: "3.8"
+        include:
+          - os: ubuntu-22.04
+            python: "3.8"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest tests.test_core tests.test_http -v
@@ -36,7 +43,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Siapkan mesin seperti komputer baru
         run: |
           sudo systemctl disable --now apache2 nginx mysql 2>/dev/null || true
@@ -65,8 +72,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Pasang XAMPP portable
@@ -75,6 +82,11 @@ jobs:
           curl -sSfL --retry 3 -o /tmp/xampp.7z "https://downloads.sourceforge.net/project/xampp/XAMPP%20Windows/8.2.12/xampp-portable-windows-x64-8.2.12-0-VS16.7z"
           7z x -y -oC:/ /tmp/xampp.7z >/dev/null
           ls C:/xampp
+      - name: Kosongkan port 80
+        shell: pwsh
+        run: |
+          Stop-Service W3SVC, WAS -Force -ErrorAction SilentlyContinue
+          netstat -ano -p TCP | Select-String ":80 |:443 |:3306 "
       - name: Uji integrasi
         env:
           PYTHONUTF8: "1"

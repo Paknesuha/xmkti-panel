@@ -18,6 +18,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -270,6 +271,8 @@ def cmd_apply(data):
     if running:
         # Apache perlu restart penuh ketika modul atau port 443 baru diaktifkan.
         must(["systemctl", "reload" if server == "nginx" else "restart", server], "Gagal memuat ulang %s." % server)
+        if server == "nginx":
+            time.sleep(0.6)  # reload Nginx asinkron; tunggu worker baru siap melayani
     return {"running": running, "warnings": warnings}
 
 

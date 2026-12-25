@@ -197,13 +197,17 @@ class Windows:
             exe = "mysqld.exe"
         if self._running(base, exe):
             return
-        proc = subprocess.Popen(cmd, cwd=str(base), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, creationflags=DETACHED, close_fds=True)
+        # Kesalahan awal (misalnya port terpakai) hanya ditulis ke stderr, belum ke file log.
+        output = self.state.folder / (service_id + "-start.log")
+        with open(output, "wb") as out:
+            proc = subprocess.Popen(cmd, cwd=str(base), stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                    creationflags=DETACHED, close_fds=True)
         limit = time.monotonic() + 30
         while time.monotonic() < limit:
             if proc.poll() is not None:
+                detail = output.read_text(encoding="utf-8", errors="replace").strip()[-1500:]
                 raise PanelError("%s langsung berhenti. Penyebab tersering: port dipakai program lain "
-                                 "(IIS, Skype, MySQL lain). Periksa menu Log." % exe)
+                                 "(IIS, Skype, MySQL lain).\n%s" % (exe, detail or "Periksa menu Log."))
             if any(pid in listening() for pid in self._running(base, exe)):
                 return
             time.sleep(0.4)

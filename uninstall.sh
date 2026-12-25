@@ -13,13 +13,20 @@ sudo rm -f /etc/nginx/sites-enabled/xmkti-*.conf /etc/nginx/sites-available/xmkt
     /etc/apache2/sites-enabled/xmkti-*.conf /etc/apache2/sites-available/xmkti-*.conf \
     /etc/php/*/fpm/pool.d/xmkti-*.conf /etc/php/*/fpm/conf.d/99-xmkti.ini
 sudo sed -i '/^# >>> xmkti-panel/,/^# <<< xmkti-panel/d' /etc/hosts
-for unit in nginx apache2 $(cd /etc/php 2>/dev/null && ls -d [0-9]* | sed 's/.*/php&-fpm/'); do
+units=(nginx apache2)
+for folder in /etc/php/*/fpm; do
+    version="$(basename "$(dirname "$folder")")"
+    [[ -d "$folder" ]] && units+=("php$version-fpm")
+done
+for unit in "${units[@]}"; do
     if systemctl is-active --quiet "$unit"; then sudo systemctl restart "$unit"; fi
 done
 sudo rm -rf "$(dirname "$helper")" /etc/xmkti-panel /etc/sudoers.d/xmkti-panel
 
 rm -f "$HOME/.local/bin/xmkti-panel" "$HOME/.local/share/applications/xmkti-panel.desktop"
-rm -rf "$dest"/{backend,core,frontend,bin,LICENSE,uninstall.sh}
+for item in backend core frontend bin LICENSE uninstall.sh; do
+    rm -rf "${dest:?}/$item"
+done
 if [[ "${1:-}" == "--purge" ]]; then
     rm -rf "$dest"
     echo "XMKTI Panel dan datanya sudah dihapus."
