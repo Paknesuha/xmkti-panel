@@ -1,0 +1,87 @@
+name: Uji
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.8", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest tests.test_core tests.test_http -v
+      - if: runner.os == 'Linux' && matrix.python == '3.13'
+        run: |
+          pip install -q ruff
+          ruff check .
+          shellcheck install.sh uninstall.sh bin/xmkti-panel.sh
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Siapkan mesin seperti komputer baru
+        run: |
+          sudo systemctl disable --now apache2 nginx mysql 2>/dev/null || true
+          sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq 'mysql-*' 'apache2*' 'nginx*' >/dev/null
+          sudo rm -rf /var/lib/mysql /etc/mysql /etc/apache2 /etc/nginx
+      - name: Pasang panel
+        run: |
+          bash install.sh
+          (nohup ~/.local/bin/xmkti-panel --no-browser > panel.log 2>&1 &)
+          sleep 2
+      - name: Pasang komponen lewat panel
+        run: python3 tests/install_components.py
+      - name: Uji integrasi
+        run: python3 tests/integration_linux.py
+      - name: Hapus panel
+        run: |
+          curl -s http://127.0.0.1:5758/api/session >/dev/null && pkill -f backend/app.py
+          bash ~/.local/share/xmkti-panel/uninstall.sh --purge
+          test ! -e /etc/sudoers.d/xmkti-panel
+          test ! -e ~/.local/share/xmkti-panel
+          systemctl is-active nginx
+      - if: failure()
+        run: cat panel.log; sudo journalctl -n 100 --no-pager
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Pasang XAMPP portable
+        shell: bash
+        run: |
+          curl -sSfL --retry 3 -o /tmp/xampp.7z "https://downloads.sourceforge.net/project/xampp/XAMPP%20Windows/8.2.12/xampp-portable-windows-x64-8.2.12-0-VS16.7z"
+          7z x -y -oC:/ /tmp/xampp.7z >/dev/null
+          ls C:/xampp
+      - name: Uji integrasi
+        env:
+          PYTHONUTF8: "1"
+        run: python tests/integration_windows.py
+      - name: Uji peluncur .bat
+        shell: cmd
+        run: xmkti-panel.bat --version
+      - if: failure()
+        shell: bash
+        run: tail -n 40 C:/xampp/apache/logs/error.log C:/xampp/mysql/data/mysql_error.log

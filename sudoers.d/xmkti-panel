@@ -1,0 +1,3 @@
+# XMKTI Panel: hanya satu program milik root yang boleh dijalankan tanpa password.
+# install.sh mengganti @USER@ dengan nama user yang memasang panel.
+@USER@ ALL=(root) NOPASSWD: /usr/local/lib/xmkti-panel/xmkti-helper

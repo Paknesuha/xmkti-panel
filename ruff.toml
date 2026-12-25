@@ -1,0 +1,10 @@
+line-length = 125
+target-version = "py38"
+include = ["*.py", "helper/xmkti-helper"]
+
+[lint]
+select = ["E", "F", "W", "B"]
+ignore = ["B904", "E402"]
+
+[lint.per-file-ignores]
+"tests/*" = ["E501"]

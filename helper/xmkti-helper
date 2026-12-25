@@ -1,0 +1,446 @@
+#!/usr/bin/python3 -I
+"""Satu-satunya bagian XMKTI Panel yang berjalan sebagai root (Linux).
+
+Dipasang milik root di /usr/local/lib/xmkti-panel sehingga tidak bisa diubah
+user biasa. Hanya menerima perintah pada tabel COMMANDS di bagian bawah, dan
+semua nilai divalidasi ulang di sini: helper tidak mempercayai backend.
+
+Input: JSON lewat stdin. Output: JSON lewat stdout (kecuali ``install``).
+"""
+import fcntl
+import glob
+import json
+import os
+import pwd
+import grp
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from core import certs, hostsfile, validate, vhost
+
+os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+os.environ["LC_ALL"] = "C.UTF-8"
+
+CERT_DIR = "/etc/xmkti-panel/ssl"
+PMA_ROOT = "/usr/share/phpmyadmin"
+WEB = {
+    "nginx": {"binary": "/usr/sbin/nginx", "test": ["nginx", "-t"], "dir": "/etc/nginx"},
+    "apache2": {"binary": "/usr/sbin/apache2", "test": ["apache2ctl", "configtest"], "dir": "/etc/apache2"},
+}
+PACKAGES = {
+    "nginx": ["nginx"],
+    "apache2": ["apache2"],
+    "mariadb": ["mariadb-server"],
+    "mysql": ["mysql-server"],
+    "php": ["php-fpm", "php-cli", "php-mysql", "php-mbstring", "php-xml", "php-curl", "php-zip",
+            "php-gd", "php-intl", "php-bcmath", "php-sqlite3"],
+    # php-fpm disertakan agar apt tidak menarik mod_php beserta Apache.
+    "phpmyadmin": ["php-fpm", "phpmyadmin"],
+}
+
+
+class Failure(Exception):
+    pass
+
+
+def run(cmd, **kwargs):
+    kwargs.setdefault("stdout", subprocess.PIPE)
+    kwargs.setdefault("stderr", subprocess.STDOUT)
+    if "input" not in kwargs:
+        kwargs.setdefault("stdin", subprocess.DEVNULL)
+    done = subprocess.run(cmd, **kwargs)
+    return done.returncode, (done.stdout or b"").decode("utf-8", "replace").strip()
+
+
+def must(cmd, message, **kwargs):
+    code, text = run(cmd, **kwargs)
+    if code:
+        raise Failure("%s\n%s" % (message, text[-3000:]))
+    return text
+
+
+def caller():
+    """User yang menjalankan sudo. Panel tidak boleh dijalankan langsung oleh root."""
+    uid = int(os.environ.get("SUDO_UID") or 0)
+    if uid == 0:
+        raise Failure("Helper harus dipanggil lewat sudo oleh user biasa.")
+    return pwd.getpwuid(uid)
+
+
+def php_versions():
+    found = [p.split("/")[3] for p in glob.glob("/etc/php/*/fpm/php.ini")]
+    return sorted((v for v in found if re.fullmatch(r"\d\.\d{1,2}", v)), key=lambda v: [int(n) for n in v.split(".")])
+
+
+def need_php(value):
+    version = validate.php_version(value)
+    if version not in php_versions():
+        raise Failure("PHP %s belum terpasang." % version)
+    return version
+
+
+def units():
+    names = ["nginx", "apache2", "mariadb", "mysql"]
+    return names + ["php%s-fpm" % v for v in php_versions()]
+
+
+def is_active(unit):
+    return run(["systemctl", "is-active", "--quiet", unit])[0] == 0
+
+
+def unit_errors(unit):
+    return run(["journalctl", "-u", unit, "-n", "15", "--no-pager", "-o", "cat"])[1]
+
+
+# ---------------------------------------------------------------- layanan
+
+def cmd_service(data):
+    unit, action = data.get("unit"), data.get("action")
+    if unit not in units() or action not in ("start", "stop", "restart", "enable", "disable"):
+        raise Failure("Layanan atau aksi tidak dikenal.")
+    code, text = run(["systemctl", action, unit])
+    if code:
+        raise Failure("Gagal menjalankan '%s' pada %s.\n%s\n%s" % (action, unit, text, unit_errors(unit)))
+    return {}
+
+
+def cmd_webserver(data):
+    """Jadikan satu web server aktif dan matikan yang lain (keduanya memakai port 80)."""
+    chosen = data.get("server")
+    if chosen not in WEB or not os.path.exists(WEB[chosen]["binary"]):
+        raise Failure("Web server belum terpasang.")
+    for name, info in WEB.items():
+        if name != chosen and os.path.exists(info["binary"]):
+            run(["systemctl", "disable", "--now", name])
+    code, text = run(["systemctl", "enable", "--now", chosen])
+    if code:
+        raise Failure("Gagal menyalakan %s.\n%s\n%s" % (chosen, text, unit_errors(chosen)))
+    return {}
+
+
+def cmd_ports(_data):
+    """Port TCP yang didengarkan, dikelompokkan per nama proses."""
+    text = run(["ss", "-ltnpH"])[1]
+    result = {}
+    for line in text.splitlines():
+        cols = line.split()
+        if len(cols) < 4:
+            continue
+        port = cols[3].rsplit(":", 1)[-1]
+        for name in set(re.findall(r'\("([^"]+)",pid=', line)):
+            if port.isdigit():
+                result.setdefault(name, set()).add(int(port))
+    return {name: sorted(ports) for name, ports in result.items()}
+
+
+# ---------------------------------------------------------------- website
+
+def check_root(path, user):
+    real = os.path.realpath(path)
+    allowed = [os.path.realpath(user.pw_dir), "/var/www", "/srv"]
+    if not any(real == base or real.startswith(base.rstrip("/") + "/") for base in allowed):
+        raise Failure("Folder website harus berada di dalam %s, /var/www, atau /srv." % user.pw_dir)
+    if not os.path.isdir(real):
+        raise Failure("Folder %s tidak ditemukan." % path)
+
+
+def panel_files():
+    found = []
+    for info in WEB.values():
+        for sub in ("sites-available", "sites-enabled"):
+            found += glob.glob("%s/%s/xmkti-*.conf" % (info["dir"], sub))
+    return found
+
+
+def snapshot(paths):
+    saved = {}
+    for path in paths:
+        if os.path.islink(path):
+            saved[path] = ("link", os.readlink(path))
+        else:
+            with open(path, "rb") as fh:
+                saved[path] = ("file", fh.read())
+    return saved
+
+
+def restore(saved):
+    for path in panel_files():
+        os.unlink(path)
+    for path, (kind, value) in saved.items():
+        if kind == "link":
+            os.symlink(value, path)
+        else:
+            with open(path, "wb") as fh:
+                fh.write(value)
+
+
+def ensure_pool(version, user):
+    """Buat pool FPM milik user dan kembalikan path socket-nya."""
+    socket = "/run/php/xmkti-%s-%s.sock" % (user.pw_name, version)
+    path = "/etc/php/%s/fpm/pool.d/xmkti-%s.conf" % (version, user.pw_name)
+    text = vhost.fpm_pool(user.pw_name, grp.getgrgid(user.pw_gid).gr_name, socket)
+    old = None
+    if os.path.exists(path):
+        with open(path) as fh:
+            old = fh.read()
+    if old == text:
+        return socket
+    with open(path, "w") as fh:
+        fh.write(text)
+    code, out = run(["php-fpm" + version, "-t"])
+    if code:
+        if old is None:
+            os.unlink(path)
+        else:
+            with open(path, "w") as fh:
+                fh.write(old)
+        raise Failure("Konfigurasi PHP-FPM ditolak.\n" + out)
+    unit = "php%s-fpm" % version
+    if is_active(unit):
+        must(["systemctl", "restart", unit], "Gagal memuat ulang PHP-FPM.")
+    return socket
+
+
+def cmd_apply(data):
+    """Samakan konfigurasi sistem dengan daftar website dari panel.
+
+    Bersifat deklaratif: tambah, ubah, hapus, dan pindah web server memakai
+    jalur yang sama. Jika uji sintaks gagal, semua file dikembalikan.
+    """
+    user = caller()
+    server = data.get("server")
+    if server not in WEB or not os.path.exists(WEB[server]["binary"]):
+        raise Failure("Web server belum terpasang.")
+    sites = [validate.site(item) for item in data.get("sites", [])]
+    names = vhost.host_names(sites)
+    if len(set(names)) != len(names):
+        raise Failure("Ada domain yang terdaftar dua kali.")
+
+    active = [site for site in sites if site["enabled"]]
+    has_pma = os.path.exists(PMA_ROOT + "/index.php")
+    warnings, wanted = [], {}
+    make = vhost.nginx if server == "nginx" else vhost.apache
+    for site in active:
+        check_root(site["root"], user)
+        socket = ""
+        if site["type"] == "php":
+            socket = ensure_pool(need_php(site["php"]), user)
+        cert = certs.ensure_cert(CERT_DIR, site["domain"]) if site["ssl"] else None
+        wanted[site["domain"]] = make(site["domain"], site["root"], site["type"], socket=socket,
+                                      port=site["port"], cert=cert)
+        if site["pma"]:
+            versions = php_versions()
+            if not has_pma or not versions:
+                warnings.append("phpMyAdmin belum terpasang, jadi pma.%s belum aktif." % site["domain"])
+                continue
+            name = vhost.pma_domain(site["domain"])
+            cert = certs.ensure_cert(CERT_DIR, name) if site["ssl"] else None
+            # phpMyAdmin memakai pool bawaan karena config Debian hanya terbaca www-data.
+            wanted[name] = make(name, PMA_ROOT, "php", socket="/run/php/php%s-fpm.sock" % versions[-1],
+                                cert=cert, local_only=True)
+
+    if server == "apache2":
+        modules = ["rewrite", "headers", "setenvif", "proxy", "proxy_http", "proxy_fcgi"]
+        if any(site["ssl"] for site in active):
+            modules.append("ssl")
+        must(["a2enmod", "-q"] + modules, "Gagal mengaktifkan modul Apache.")
+
+    saved = snapshot(panel_files())
+    base = WEB[server]["dir"]
+    try:
+        for path in panel_files():
+            os.unlink(path)
+        for name, text in wanted.items():
+            target = "%s/sites-available/xmkti-%s.conf" % (base, name)
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.symlink(target, "%s/sites-enabled/xmkti-%s.conf" % (base, name))
+        must(WEB[server]["test"], "Uji konfigurasi %s gagal, perubahan dibatalkan." % server)
+    except Exception:
+        restore(saved)
+        raise
+
+    hostsfile.update("/etc/hosts", names)
+    running = is_active(server)
+    if running:
+        # Apache perlu restart penuh ketika modul atau port 443 baru diaktifkan.
+        must(["systemctl", "reload" if server == "nginx" else "restart", server], "Gagal memuat ulang %s." % server)
+    return {"running": running, "warnings": warnings}
+
+
+# ---------------------------------------------------------------- PHP
+
+def cmd_php_set(data):
+    version = need_php(data.get("version"))
+    values = validate.php_settings(data.get("settings"))
+    path = "/etc/php/%s/fpm/conf.d/99-xmkti.ini" % version
+    old = None
+    if os.path.exists(path):
+        with open(path) as fh:
+            old = fh.read()
+    with open(path, "w") as fh:
+        fh.write(vhost.MARK.replace("#", ";", 1))
+        for key, value in sorted(values.items()):
+            fh.write("%s = %s\n" % (key, value))
+    code, out = run(["php-fpm" + version, "-t"])
+    if code:
+        if old is None:
+            os.unlink(path)
+        else:
+            with open(path, "w") as fh:
+                fh.write(old)
+        raise Failure("PHP menolak pengaturan ini.\n" + out)
+    return restart_fpm(version)
+
+
+def restart_fpm(version):
+    unit = "php%s-fpm" % version
+    if is_active(unit):
+        must(["systemctl", "restart", unit], "Gagal memuat ulang PHP-FPM.")
+    return {}
+
+
+def cmd_php_ext(data):
+    version = need_php(data.get("version"))
+    name = validate.extension(data.get("name"))
+    if not os.path.exists("/etc/php/%s/mods-available/%s.ini" % (version, name)):
+        raise Failure("Ekstensi %s tidak tersedia." % name)
+    tool = "phpenmod" if data.get("enabled") else "phpdismod"
+    must([tool, "-v", version, name], "Gagal mengubah ekstensi %s." % name)
+    return restart_fpm(version)
+
+
+# ---------------------------------------------------------------- database
+
+def cmd_db_bootstrap(_data):
+    """Buat akun admin untuk panel, supaya perintah SQL tidak perlu dijalankan root."""
+    client = shutil.which("mariadb") or shutil.which("mysql")
+    if not client:
+        raise Failure("MariaDB/MySQL belum terpasang.")
+    password = secrets.token_urlsafe(24)
+    sql = ""
+    for host in ("localhost", "127.0.0.1"):
+        account = "'xmkti_admin'@'%s'" % host
+        sql += "CREATE USER IF NOT EXISTS %s IDENTIFIED BY '%s';\n" % (account, password)
+        sql += "ALTER USER %s IDENTIFIED BY '%s';\n" % (account, password)
+        sql += "GRANT ALL PRIVILEGES ON *.* TO %s WITH GRANT OPTION;\n" % account
+    must([client, "--no-defaults", "-u", "root"],
+         "Tidak bisa masuk sebagai root database. Isi akun admin database di menu Pengaturan.", input=sql.encode())
+    return {"user": "xmkti_admin", "password": password}
+
+
+# ---------------------------------------------------------------- log
+
+def log_source(key):
+    fixed = {
+        "nginx-error": ("/var/log/nginx/error.log", "nginx"),
+        "nginx-access": ("/var/log/nginx/access.log", "nginx"),
+        "apache2-error": ("/var/log/apache2/error.log", "apache2"),
+        "apache2-access": ("/var/log/apache2/access.log", "apache2"),
+        "mariadb": ("/var/log/mysql/error.log", "mariadb"),
+        "mysql": ("/var/log/mysql/error.log", "mysql"),
+    }
+    if key in fixed:
+        return fixed[key]
+    if key.startswith("php-"):
+        version = need_php(key[4:])
+        return "/var/log/php%s-fpm.log" % version, "php%s-fpm" % version
+    kind, _, name = key.partition(":")
+    parts = kind.split("-")
+    if len(parts) == 3 and parts[0] == "site" and parts[1] in WEB and parts[2] in ("error", "access"):
+        return "/var/log/%s/xmkti-%s.%s.log" % (parts[1], validate.domain(name), parts[2]), ""
+    raise Failure("Log tidak dikenal.")
+
+
+def cmd_log(data):
+    path, unit = log_source(str(data.get("key", "")))
+    lines = max(1, min(int(data.get("lines", 200)), 2000))
+    text = ""
+    if os.path.isfile(path) and os.path.getsize(path):
+        text = run(["tail", "-n", str(lines), path])[1]
+    elif unit:
+        text = run(["journalctl", "-u", unit, "-n", str(lines), "--no-pager"])[1]
+        path = "journalctl -u " + unit
+    return {"path": path, "text": text}
+
+
+# ---------------------------------------------------------------- instalasi
+
+def cmd_install(data):
+    name = data.get("component")
+    if name not in PACKAGES:
+        raise Failure("Paket tidak dikenal.")
+    if name in ("mariadb", "mysql"):
+        if os.path.exists("/usr/sbin/mysqld") or os.path.exists("/usr/sbin/mariadbd"):
+            raise Failure("Server database sudah terpasang. MariaDB dan MySQL tidak bisa dipasang bersamaan.")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="a")
+    if name == "phpmyadmin":
+        answers = "phpmyadmin phpmyadmin/dbconfig-install boolean false\n"
+        answers += "phpmyadmin phpmyadmin/reconfigure-webserver multiselect\n"
+        run(["debconf-set-selections"], input=answers.encode())
+    other = {"nginx": "apache2", "apache2": "nginx"}.get(name)
+    conflict = bool(other and os.path.exists(WEB[other]["binary"]))
+    quiet = ["-y", "-o", "DPkg::Lock::Timeout=120", "-o", "Dpkg::Use-Pty=0"]
+    for step in (["apt-get", "update", "-o", "Dpkg::Use-Pty=0"],
+                 ["apt-get", "install", "--no-install-recommends"] + quiet + PACKAGES[name]):
+        print("$ " + " ".join(step), flush=True)
+        code = subprocess.run(step, env=env, stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT).returncode
+        if code and step[1] == "install":
+            raise Failure("apt-get berhenti dengan kode %d." % code)
+    if conflict:
+        run(["systemctl", "disable", "--now", name])
+        print("%s dipasang dalam keadaan mati karena %s sudah memakai port 80." % (name, other), flush=True)
+    print("Selesai.", flush=True)
+    return None
+
+
+COMMANDS = {
+    "service": cmd_service,
+    "webserver": cmd_webserver,
+    "ports": cmd_ports,
+    "apply": cmd_apply,
+    "php-set": cmd_php_set,
+    "php-ext": cmd_php_ext,
+    "db-bootstrap": cmd_db_bootstrap,
+    "log": cmd_log,
+    "install": cmd_install,
+}
+READ_ONLY = ("ports", "log")
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
+        print("Pemakaian: xmkti-helper {%s} < input.json" % "|".join(COMMANDS), file=sys.stderr)
+        return 2
+    name = sys.argv[1]
+    os.umask(0o022)
+    os.chdir("/")
+    try:
+        if os.geteuid() != 0:
+            raise Failure("Helper harus dijalankan lewat sudo.")
+        data = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(data, dict):
+            raise Failure("Input tidak valid.")
+        if name not in READ_ONLY:
+            lock = open("/run/xmkti-panel.lock", "w")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        result = COMMANDS[name](data)
+    except (Failure, ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+        message = str(error) or error.__class__.__name__
+        if name == "install":
+            print("GAGAL: " + message, flush=True)
+        else:
+            print(json.dumps({"error": message}))
+        return 1
+    if result is not None:
+        print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
