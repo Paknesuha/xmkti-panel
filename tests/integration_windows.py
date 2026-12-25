@@ -19,6 +19,9 @@ SERVER = make_server(DATA, 0)
 threading.Thread(target=SERVER.serve_forever, daemon=True).start()
 api = Client(SERVER.server_address[1])
 HTDOCS = XAMPP / "htdocs"
+# Runner CI sudah admin sehingga dialog UAC tidak muncul, tetapi seluruh jalur
+# "jalankan ulang sebagai admin" tetap dilewati seperti pada komputer pengguna.
+winadmin.is_admin = lambda: False
 
 
 def service(sid):
