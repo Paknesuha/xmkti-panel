@@ -35,8 +35,8 @@ def is_admin() -> bool:
         return False
 
 
-def _run(*cmd):
-    done = subprocess.run(list(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+def _run(*cmd, cwd=None):
+    done = subprocess.run(list(cmd), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                           creationflags=NO_WINDOW)
     if done.returncode:
         raise RuntimeError("%s\n%s" % (" ".join(cmd), done.stdout.decode("utf-8", "replace").strip()))
@@ -77,10 +77,20 @@ def perform(actions):
         elif op == "install" and not _state(name):
             base = Path(validate.path(item["xampp"], windows=True))
             if item["service"] == "apache":
-                _run(str(base / "apache/bin/httpd.exe"), "-k", "install", "-n", name)
+                cmd = [str(base / "apache/bin/httpd.exe"), "-k", "install", "-n", name]
             else:
-                _run(str(base / "mysql/bin/mysqld.exe"), "--install", name,
-                     "--defaults-file=" + str(base / "mysql/bin/my.ini"))
+                cmd = [str(base / "mysql/bin/mysqld.exe"), "--install", name,
+                       "--defaults-file=" + str(base / "mysql/bin/my.ini")]
+            try:
+                # XAMPP portable memakai path tanpa huruf drive, jadi drive kerjanya harus sama.
+                _run(*cmd, cwd=str(base))
+                if item.get("start"):
+                    _run("sc.exe", "start", name)
+                    _wait(name, "running")
+            except RuntimeError:
+                if _state(name):
+                    _run("sc.exe", "delete", name)
+                raise
         elif op == "remove" and _state(name):
             _run("sc.exe", "delete", name)
 

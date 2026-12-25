@@ -164,8 +164,12 @@ class Windows:
             if not managed:
                 if running:
                     self._stop(base, service_id)
-                self._elevate([{"op": "install", "service": service_id, "xampp": str(base)}]
-                              + ([{"op": "start", "service": service_id}] if running else []))
+                try:
+                    self._elevate([{"op": "install", "service": service_id, "xampp": str(base), "start": running}])
+                except PanelError:
+                    if running:  # izin ditolak atau gagal: kembalikan seperti semula
+                        self._start(base, service_id)
+                    raise
         elif action == "disable":
             if managed:
                 self._elevate([{"op": "stop", "service": service_id}, {"op": "remove", "service": service_id}])
