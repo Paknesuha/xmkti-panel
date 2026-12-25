@@ -119,7 +119,8 @@ async function render() {
     /** Ganti isi halaman, kecuali pengguna sudah pindah. */
     show: (...nodes) => mine === turn && frame.page.replaceChildren(...nodes.flat().filter(Boolean)),
     onLeave: (fn) => { if (mine === turn) leave = fn; else fn(); },
-    reload: () => mine === turn && render(),
+    /** Muat ulang selama menu yang sama masih terbuka, walaupun isinya sudah digambar ulang. */
+    reload: () => frame.page.dataset.id === found[0] && render(),
   };
   if (!frame.page.childElementCount || frame.page.dataset.id !== found[0]) page.show(heading(), h("p.muted", "Memuat..."));
   frame.page.dataset.id = found[0];
